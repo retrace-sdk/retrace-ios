@@ -1,6 +1,8 @@
 import Foundation
 
 private let crashMarkerFileName = ".crash_pending"
+private let pendingCrashFilePrefix = "pending_crash_replay"
+private let pendingCrashMetaFileName = "pending_crash_replay.meta"
 
 private final class RetraceState: @unchecked Sendable {
     static let shared = RetraceState()
@@ -13,6 +15,7 @@ private final class RetraceState: @unchecked Sendable {
     var metricsHandler: (@Sendable (FrameMetrics) -> Void)?
     var previousExceptionHandler: (@convention(c) (NSException) -> Void)?
     var installedExceptionHandler: Bool = false
+    var crashReplayTask: Task<Void, Never>?
 
     #if canImport(UIKit)
     @MainActor var capturer: RetraceCapturer?
@@ -72,7 +75,21 @@ public enum Retrace {
     }
 
     /// Installs Retrace. Call once during app startup (e.g. `App.init()` or `didFinishLaunching`).
-    public static func install(config: RetraceConfig = RetraceConfig()) throws {
+    ///
+    /// Pass an optional `onCrashReplay` async closure to enable **zero-user-interaction, automatic
+    /// crash reporting**: whenever the previous session ended in a crash, Retrace exports the exact
+    /// pre-crash frames in the background (before new-session frames overwrite the ring) and invokes
+    /// `onCrashReplay` with the exported MP4/WebP.
+    ///
+    /// - Return normally from `onCrashReplay` to automatically acknowledge the crash marker.
+    /// - Throw from `onCrashReplay` (e.g., offline / 5xx) to keep the crash marker pending for retry;
+    ///   errors are caught and never crash the host app.
+    /// - Retrace contains zero networking code: use your app's own `URLSession` (Slack/Discord
+    ///   webhook, S3, Sentry, etc.) inside `onCrashReplay`.
+    public static func install(
+        config: RetraceConfig = RetraceConfig(),
+        onCrashReplay: (@Sendable (ExportResult) async throws -> Void)? = nil
+    ) throws {
         let state = RetraceState.shared
         state.lock.lock()
         if state.engine != nil {
@@ -115,28 +132,90 @@ public enum Retrace {
         }
         state.lock.unlock()
 
-        #if canImport(UIKit)
-        Task { @MainActor in
-            let stillActive: Bool = {
-                let s = RetraceState.shared
-                s.lock.lock()
-                defer { s.lock.unlock() }
-                return s.engine === engine
-            }()
-            guard stillActive else { return }
+        let startCapturer: @Sendable () -> Void = {
+            #if canImport(UIKit)
+            Task { @MainActor in
+                let stillActive: Bool = {
+                    let s = RetraceState.shared
+                    s.lock.lock()
+                    defer { s.lock.unlock() }
+                    return s.engine === engine
+                }()
+                guard stillActive else { return }
 
-            let capturer = RetraceCapturer(config: config, engine: engine) { metrics in
-                let s = RetraceState.shared
-                s.lock.lock()
-                s.lastMetrics = metrics
-                let cb = s.metricsHandler
-                s.lock.unlock()
-                cb?(metrics)
+                let capturer = RetraceCapturer(config: config, engine: engine) { metrics in
+                    let s = RetraceState.shared
+                    s.lock.lock()
+                    s.lastMetrics = metrics
+                    let cb = s.metricsHandler
+                    s.lock.unlock()
+                    cb?(metrics)
+                }
+                RetraceState.shared.capturer = capturer
+                capturer.start()
             }
-            RetraceState.shared.capturer = capturer
-            capturer.start()
+            #endif
         }
-        #endif
+
+        if hadCrash, let handler = onCrashReplay {
+            let stagedReplay = loadStagedCrashReplay(in: dir, format: config.crashReplayFormat)
+            if stagedReplay != nil {
+                startCapturer()
+            }
+            let task = Task.detached(priority: .utility) {
+                var exported: ExportResult? = stagedReplay
+                if exported == nil {
+                    do {
+                        let insp = try RetraceEngine.inspect(storageDirectory: dir)
+                        if insp.keyframeCount > 0 {
+                            let targetURL = dir.appendingPathComponent(
+                                "\(pendingCrashFilePrefix).\(config.crashReplayFormat.fileExtension)"
+                            )
+                            let result = try RetraceEngine.export(
+                                storageDirectory: dir,
+                                outputURL: targetURL,
+                                format: config.crashReplayFormat,
+                                maxDurationMs: config.crashReplayMaxDurationMs,
+                                renderTouches: config.recordTouches
+                            )
+                            saveStagedCrashMeta(in: dir, result: result)
+                            exported = result
+                        } else {
+                            acknowledgeCrashReplay(in: dir)
+                        }
+                    } catch {
+                        acknowledgeCrashReplay(in: dir)
+                    }
+                    startCapturer()
+                }
+
+                guard let result = exported else { return }
+                let stillActive: Bool = {
+                    let s = RetraceState.shared
+                    s.lock.lock()
+                    defer { s.lock.unlock() }
+                    return s.engine === engine
+                }()
+                guard stillActive, !Task.isCancelled else { return }
+
+                do {
+                    try await handler(result)
+                    acknowledgeCrashReplay(in: dir)
+                } catch {
+                    // Host upload failed (e.g., offline / 5xx): keep staged MP4 & crash marker
+                    // intact so the exact original pre-crash video retries on next launch.
+                }
+            }
+            state.lock.lock()
+            if state.engine === engine {
+                state.crashReplayTask = task
+            } else {
+                task.cancel()
+            }
+            state.lock.unlock()
+        } else {
+            startCapturer()
+        }
     }
 
     /// Returns `true` if the previous session crashed and left surviving mmap frames on disk.
@@ -152,17 +231,82 @@ public enum Retrace {
         )
     }
 
-    /// Clears the crash marker after you have exported or handled the crash replay.
+    /// Clears the crash marker and any staged crash replay after handling.
     public static func acknowledgeCrashReplay(in directory: URL? = nil) {
         let s = RetraceState.shared
         s.lock.lock()
-        if directory == nil {
+        if directory == nil || directory == s.storageDirectory {
             s.detectedCrashOnStartup = false
         }
         let activeDir = directory ?? s.storageDirectory ?? defaultStorageDirectory()
         s.lock.unlock()
-        try? FileManager.default.removeItem(
-            at: activeDir.appendingPathComponent(crashMarkerFileName)
+        let fm = FileManager.default
+        try? fm.removeItem(at: activeDir.appendingPathComponent(crashMarkerFileName))
+        try? fm.removeItem(at: activeDir.appendingPathComponent(pendingCrashMetaFileName))
+        for ext in ["mp4", "webp"] {
+            try? fm.removeItem(at: activeDir.appendingPathComponent("\(pendingCrashFilePrefix).\(ext)"))
+        }
+    }
+
+    private static func saveStagedCrashMeta(in dir: URL, result: ExportResult) {
+        let line = [
+            String(result.frameCount),
+            String(result.touchCount),
+            String(result.durationMs),
+            String(result.width),
+            String(result.height),
+            String(result.outputBytes),
+            String(result.recoveredSegments),
+            result.skippedCorruptTail ? "1" : "0",
+            String(result.encodeElapsedMs),
+        ].joined(separator: ",")
+        let metaURL = dir.appendingPathComponent(pendingCrashMetaFileName)
+        try? line.write(to: metaURL, atomically: true, encoding: .utf8)
+        #if os(iOS) || os(tvOS) || os(watchOS)
+        try? FileManager.default.setAttributes(
+            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+            ofItemAtPath: result.fileURL.path
+        )
+        try? FileManager.default.setAttributes(
+            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+            ofItemAtPath: metaURL.path
+        )
+        #endif
+    }
+
+    private static func loadStagedCrashReplay(in dir: URL, format: ExportFormat) -> ExportResult? {
+        let videoURL = dir.appendingPathComponent("\(pendingCrashFilePrefix).\(format.fileExtension)")
+        let metaURL = dir.appendingPathComponent(pendingCrashMetaFileName)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: videoURL.path),
+              fm.fileExists(atPath: metaURL.path),
+              let attrs = try? fm.attributesOfItem(atPath: videoURL.path),
+              let size = attrs[.size] as? UInt64, size > 0,
+              let raw = try? String(contentsOf: metaURL, encoding: .utf8)
+        else { return nil }
+        let p = raw.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ",")
+        guard p.count >= 9,
+              let frameCount = UInt64(p[0]),
+              let touchCount = UInt64(p[1]),
+              let durationMs = UInt64(p[2]),
+              let width = UInt32(p[3]),
+              let height = UInt32(p[4]),
+              let outputBytes = UInt64(p[5]),
+              let recoveredSegments = UInt64(p[6]),
+              let encodeElapsedMs = UInt64(p[8])
+        else { return nil }
+        return ExportResult(
+            fileURL: videoURL,
+            format: format,
+            frameCount: frameCount,
+            touchCount: touchCount,
+            durationMs: durationMs,
+            width: width,
+            height: height,
+            outputBytes: outputBytes,
+            recoveredSegments: recoveredSegments,
+            skippedCorruptTail: p[7] == "1",
+            encodeElapsedMs: encodeElapsedMs
         )
     }
 
@@ -267,14 +411,17 @@ public enum Retrace {
         let s = RetraceState.shared
         s.lock.lock()
         let eng = s.engine
+        let crashTask = s.crashReplayTask
         let shouldRestoreHandler = s.installedExceptionHandler
         let prevHandler = s.previousExceptionHandler
         s.engine = nil
+        s.crashReplayTask = nil
         s.lastMetrics = nil
         s.installedExceptionHandler = false
         s.previousExceptionHandler = nil
         s.lock.unlock()
 
+        crashTask?.cancel()
         if shouldRestoreHandler {
             NSSetUncaughtExceptionHandler(prevHandler)
         }

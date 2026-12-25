@@ -244,7 +244,7 @@ final class RetraceCapturer {
         detachTouchObserver()
 
         let observer = RetraceTouchObserver { [weak self] normalizedPt, kind in
-            guard let self else { return }
+            guard let self, !self.isPaused else { return }
             let nowMs = Self.nowMonotonicMs()
             self.boostUntilMs = nowMs + self.config.boostDurationMs
             if kind == .move && nowMs < self.lastMoveTouchMs + 80 {

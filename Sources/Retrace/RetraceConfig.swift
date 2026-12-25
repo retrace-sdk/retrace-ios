@@ -81,6 +81,10 @@ public struct RetraceConfig: Sendable, Equatable {
     public var recordTouches: Bool
     /// Install an `NSSetUncaughtExceptionHandler` hook that marks pending crash replays and flushes mmap.
     public var installCrashHandler: Bool
+    /// Output format automatically exported for `onCrashReplay` in ``Retrace/install(config:onCrashReplay:)`` (default: `.mp4`).
+    public var crashReplayFormat: ExportFormat
+    /// Maximum duration (ms) automatically exported for `onCrashReplay` (default: 30,000 ms).
+    public var crashReplayMaxDurationMs: UInt64
     /// Optional custom storage directory (defaults to `Application Support/retrace_ring`).
     public var storageDirectory: URL?
 
@@ -98,6 +102,8 @@ public struct RetraceConfig: Sendable, Equatable {
         maskAllText: Bool = false,
         recordTouches: Bool = true,
         installCrashHandler: Bool = true,
+        crashReplayFormat: ExportFormat = .mp4,
+        crashReplayMaxDurationMs: UInt64 = 30_000,
         storageDirectory: URL? = nil
     ) {
         self.idleFps = idleFps
@@ -113,6 +119,8 @@ public struct RetraceConfig: Sendable, Equatable {
         self.maskAllText = maskAllText
         self.recordTouches = recordTouches
         self.installCrashHandler = installCrashHandler
+        self.crashReplayFormat = crashReplayFormat
+        self.crashReplayMaxDurationMs = crashReplayMaxDurationMs
         self.storageDirectory = storageDirectory
     }
 }

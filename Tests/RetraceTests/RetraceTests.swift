@@ -177,4 +177,96 @@ final class RetraceTests: XCTestCase {
         try Retrace.install(config: RetraceConfig(installCrashHandler: true, storageDirectory: dir))
         Retrace.shutdown()
     }
+
+    func testAutomaticCrashReplayCallbackLifecycle() async throws {
+        struct SimulatedOfflineError: Error {}
+
+        let dir = try makeTempDir("auto-crash")
+        defer {
+            Retrace.shutdown()
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        // Seed 3 real BGRA frames and a pending crash marker from a "previous crashed run"
+        let seedEngine = try RetraceEngine(
+            storageDirectory: dir,
+            maxWidth: 360,
+            maxHeight: 640,
+            segmentSizeBytes: 2 * 1024 * 1024,
+            keyframeIntervalMs: 5_000,
+            maskStyle: .solid
+        )
+        for i in 0..<3 {
+            let frame = makeSyntheticBgraFrame(width: 360, height: 640, tick: i)
+            _ = try frame.withUnsafeBufferPointer { ptr in
+                try seedEngine.pushFrame(
+                    pixels: ptr,
+                    width: 360,
+                    height: 640,
+                    stride: 360 * 4,
+                    pixelFormat: .bgra8888,
+                    timestampMs: 2_000 + UInt64(i) * 300,
+                    masks: []
+                )
+            }
+        }
+        seedEngine.flushAsync()
+        seedEngine.close()
+
+        let marker = dir.appendingPathComponent(".crash_pending")
+        try "99999\nNSRangeException".write(to: marker, atomically: true, encoding: .utf8)
+
+        // 1. Callback throws (offline) -> receives valid MP4, does not crash, keeps marker pending
+        let failExp = expectation(description: "offline crash callback invoked")
+        try Retrace.install(
+            config: RetraceConfig(installCrashHandler: false, storageDirectory: dir)
+        ) { replay in
+            XCTAssertEqual(replay.format, .mp4)
+            XCTAssertEqual(replay.frameCount, 3)
+            XCTAssertGreaterThan(replay.outputBytes, 200)
+            defer { failExp.fulfill() }
+            throw SimulatedOfflineError()
+        }
+        await fulfillment(of: [failExp], timeout: 10.0)
+        // Small yield to ensure post-throw path completed
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertTrue(Retrace.hasPendingCrashReplay())
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent("pending_crash_replay.mp4").path))
+        Retrace.shutdown()
+
+        // 2. Next launch callback succeeds -> delivers staged MP4 & auto-cleans marker + staged files
+        let okExp = expectation(description: "successful crash callback invoked")
+        try Retrace.install(
+            config: RetraceConfig(installCrashHandler: false, storageDirectory: dir)
+        ) { replay in
+            XCTAssertEqual(replay.format, .mp4)
+            XCTAssertEqual(replay.frameCount, 3)
+            okExp.fulfill()
+        }
+        await fulfillment(of: [okExp], timeout: 10.0)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertFalse(Retrace.hasPendingCrashReplay())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("pending_crash_replay.mp4").path))
+        Retrace.shutdown()
+
+        // 3. Empty ring + pending crash marker -> auto-clears marker without invoking callback
+        let emptyDir = try makeTempDir("auto-crash-empty")
+        defer { try? FileManager.default.removeItem(at: emptyDir) }
+        try "99999\nEmptyRing".write(
+            to: emptyDir.appendingPathComponent(".crash_pending"),
+            atomically: true,
+            encoding: .utf8
+        )
+        final class Flag: @unchecked Sendable { var called = false }
+        let flag = Flag()
+        try Retrace.install(
+            config: RetraceConfig(installCrashHandler: false, storageDirectory: emptyDir)
+        ) { _ in
+            flag.called = true
+        }
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertFalse(flag.called)
+        XCTAssertFalse(Retrace.hasPendingCrashReplay())
+        Retrace.shutdown()
+    }
 }

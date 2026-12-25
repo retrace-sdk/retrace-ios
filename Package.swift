@@ -16,8 +16,8 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "RetraceFFI",
-            url: "https://github.com/retrace-sdk/retrace/releases/download/v0.1.0/RetraceFFI-v0.1.0.xcframework.zip",
-            checksum: "9f65aaf8f7d3c9c119071ecae75d2019e55eb8949377de2c6cd2a126be597a4c"
+            url: "https://github.com/retrace-sdk/retrace/releases/download/v0.1.1/RetraceFFI-v0.1.1.xcframework.zip",
+            checksum: "b7e2a50e533f6f47e25da8657742f9eab383d37741220fbb52e8debc5e0a51f4"
         ),
         .target(
             name: "Retrace",

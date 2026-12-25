@@ -17,7 +17,7 @@ Add `https://github.com/retrace-sdk/retrace-ios` in Xcode (**File → Add Packag
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/retrace-sdk/retrace-ios.git", from: "0.1.0"),
+    .package(url: "https://github.com/retrace-sdk/retrace-ios.git", from: "0.1.1"),
 ]
 ```
 
@@ -48,5 +48,5 @@ if let mailVC = RetraceDelivery.makeMailComposer(to: ["bugs@yourapp.com"], repla
 - Main source repository (Rust core + Android + iOS + CI): **[retrace-sdk/retrace](https://github.com/retrace-sdk/retrace)**
 - Verify the SLSA Build Provenance of `RetraceFFI.xcframework.zip`:
   ```bash
-  gh attestation verify RetraceFFI-v0.1.0.xcframework.zip --owner retrace-sdk
+  gh attestation verify RetraceFFI-v0.1.1.xcframework.zip --owner retrace-sdk
   ```
